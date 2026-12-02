@@ -7,3 +7,7 @@ __pycache__/
 .DS_Store
 venv/
 .venv/
+
+# Segredos gerados localmente quando as variaveis nao estao configuradas
+.secret_key
+.jwt_secret_key
