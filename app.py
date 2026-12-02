@@ -4,6 +4,8 @@ Cartório 3.0 | Blockchain | Tokenização | Fábrica de Moedas
 NotarizeX Tokenização LTDA — CNPJ: 61.922.930/0001-97
 """
 import os
+import hmac
+import secrets
 import hashlib
 import datetime
 import json
@@ -25,8 +27,26 @@ import mercadopago
 app = Flask(__name__)
 CORS(app, resources={r"/api/*": {"origins": "*"}})
 
-app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'notarizex-secret-2026-cartorio3')
-app.config['JWT_SECRET_KEY'] = os.environ.get('JWT_SECRET_KEY', 'jwt-notarizex-2026-blockchain')
+def _secret_from_env(name: str) -> str:
+    """Lê o segredo do ambiente. Sem ele, gera um aleatório e grava em disco para que
+    todos os workers do gunicorn usem o mesmo valor (nunca um valor fixo no código,
+    pois um segredo publicado no GitHub permitiria forjar sessões)."""
+    value = os.environ.get(name)
+    if value:
+        return value
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f'.{name.lower()}')
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as handle:
+            handle.write(secrets.token_urlsafe(48))
+        print(f"[AVISO] {name} não configurado; segredo aleatório gerado em disco. Configure {name} no Railway.")
+    except FileExistsError:
+        pass
+    with open(path) as handle:
+        return handle.read().strip()
+
+app.config['SECRET_KEY'] = _secret_from_env('SECRET_KEY')
+app.config['JWT_SECRET_KEY'] = _secret_from_env('JWT_SECRET_KEY')
 app.config['JWT_ACCESS_TOKEN_EXPIRES'] = datetime.timedelta(hours=24)
 app.config['DATABASE'] = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'notarizex.db')
 
@@ -35,17 +55,18 @@ jwt = JWTManager(app)
 # ─────────────────────────────────────────────
 # Credenciais
 # ─────────────────────────────────────────────
-MERCADOPAGO_ACCESS_TOKEN = os.environ.get(
-    'MERCADOPAGO_ACCESS_TOKEN',
-    'APP_USR-3111267487078079-081918-9bfab1d356edf1351cd796279256343c-2629226583'
-)
-MERCADOPAGO_PUBLIC_KEY = os.environ.get(
-    'MERCADOPAGO_PUBLIC_KEY',
-    'APP_USR-10835d00-01f0-46f7-8b52-189c57910ea1'
-)
+MERCADOPAGO_ACCESS_TOKEN = os.environ.get('MERCADOPAGO_ACCESS_TOKEN', '')
+MERCADOPAGO_PUBLIC_KEY = os.environ.get('MERCADOPAGO_PUBLIC_KEY', '')
 CONTACT_EMAIL = os.environ.get('CONTACT_EMAIL', 'henriquecampos66@gmail.com')
 
-mp_sdk = mercadopago.SDK(MERCADOPAGO_ACCESS_TOKEN)
+mp_sdk = mercadopago.SDK(MERCADOPAGO_ACCESS_TOKEN) if MERCADOPAGO_ACCESS_TOKEN else None
+ADMIN_TOKEN = os.environ.get('ADMIN_TOKEN', '')
+
+
+@app.before_request
+def _require_payment_config():
+    if request.path.startswith('/api/payments/') and request.path != '/api/payments/webhook' and mp_sdk is None:
+        return jsonify({'error': 'Pagamentos indisponíveis: configure MERCADOPAGO_ACCESS_TOKEN.'}), 503
 
 # ─────────────────────────────────────────────
 # Banco de Dados
@@ -976,7 +997,7 @@ def payment_webhook():
         
         payment_id = data.get('data', {}).get('id')
 
-        if payment_id:
+        if payment_id and mp_sdk is not None:
             try:
                 result = mp_sdk.payment().get(payment_id)
                 payment = result.get('response', {})
@@ -1027,6 +1048,9 @@ def contact():
 # ─────────────────────────────────────────────
 @app.route('/api/admin/stats', methods=['GET'])
 def admin_stats():
+    supplied = request.headers.get('Authorization', '').removeprefix('Bearer ').strip()
+    if not ADMIN_TOKEN or not hmac.compare_digest(supplied, ADMIN_TOKEN):
+        return jsonify({'error': 'Não autorizado.'}), 401
     db = get_db()
     stats = {
         'users': db.execute('SELECT COUNT(*) as c FROM users').fetchone()['c'],
